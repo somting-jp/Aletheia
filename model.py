@@ -265,6 +265,7 @@ class GPTConfig:
     mhc_streams: int = 1  # 1 = standard residual stream; >1 (e.g. 4) = KromHC hyper-connections
     mhc_checkpoint: bool = False  # recompute mHC interaction layers in backward to save VRAM
     compact_rank: int = 0  # 0 = off; >0 = CompAct random-projection activation compression rank
+    fused_kernels: str = "off"  # "off" | "triton" | "triton-all" | "liger" (same checkpoint layout!)
 
     def __post_init__(self):
         if self.vocab_size < 1:
@@ -297,6 +298,8 @@ class GPTConfig:
             raise ValueError("mhc_streams must be a positive power of 2 (e.g. 1, 2, 4)")
         if self.compact_rank < 0:
             raise ValueError("compact_rank must be non-negative")
+        if self.fused_kernels not in ("off", "triton", "triton-all", "liger"):
+            raise ValueError("fused_kernels must be 'off', 'triton', 'triton-all', or 'liger'")
 
 
 PRESETS = {
@@ -317,12 +320,17 @@ PRESETS = {
 
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization. Faster and standard in modern LLMs."""
-    def __init__(self, dim, eps=1e-5):
+    def __init__(self, dim, eps=1e-5, fused_kernels="off"):
         super().__init__()
         self.eps = eps
+        self.fused_kernels = fused_kernels
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
+        fk = self.fused_kernels
+        if fk != "off" and x.is_cuda:
+            from fused_kernels import fused_rms_norm
+            return fused_rms_norm(x, self.weight, self.eps, backend=fk)
         if hasattr(F, "rms_norm"):
             w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
             return F.rms_norm(x, (x.size(-1),), w, self.eps)
@@ -386,8 +394,9 @@ class Attention(nn.Module):
         self.proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
 
         # QK-Norm: prevents attention logits from blowing up in deeper models
-        self.q_norm = RMSNorm(self.hd)
-        self.k_norm = RMSNorm(self.hd)
+        self.fused_kernels = getattr(cfg, "fused_kernels", "off")
+        self.q_norm = RMSNorm(self.hd, fused_kernels=self.fused_kernels)
+        self.k_norm = RMSNorm(self.hd, fused_kernels=self.fused_kernels)
         self._rope_cos = None
         self._rope_sin = None
         self._rope_len = 0
@@ -409,25 +418,49 @@ class Attention(nn.Module):
         kv_size = self.n_kv_head * self.hd
         q, k, v = _compact_linear(self.qkv, x, self._compact_state).split((q_size, kv_size, kv_size), dim=-1)
 
-        q = q.view(B, T, self.n_head, self.hd).transpose(1, 2)
-        k = k.view(B, T, self.n_kv_head, self.hd).transpose(1, 2)
-        v = v.view(B, T, self.n_kv_head, self.hd).transpose(1, 2)
-
-        # Apply QK norm
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-
         cache_len = past_kv[0].size(2) if past_kv is not None else 0
         rope_offset = cache_len if pos_offset is None else pos_offset
-        if self.position_encoding == "rope":
-            if self.hd % 2:
-                raise ValueError(f"RoPE requires an even head dimension, got {self.hd}")
-            cos, sin = self._rope_angles(rope_offset + T, x.device, q.dtype)
-            if rope_offset:
-                cos = cos[:, :, rope_offset:rope_offset + T, :]
-                sin = sin[:, :, rope_offset:rope_offset + T, :]
-            q = self._apply_rope(q, cos, sin)
-            k = self._apply_rope(k, cos, sin)
+        v = v.view(B, T, self.n_kv_head, self.hd).transpose(1, 2)
+        if (
+            self.fused_kernels in ("triton", "triton-all")
+            and self.position_encoding == "rope"
+            and past_kv is None
+            and not use_cache
+            and rope_offset == 0
+            and q.is_cuda
+            and self.hd % 2 == 0
+            and self.hd <= 256
+        ):
+            from fused_kernels import fused_qk_norm_rope
+            cos, sin = self._rope_angles(T, x.device, q.dtype)
+            cos_2d = cos.reshape(T, self.hd // 2)
+            sin_2d = sin.reshape(T, self.hd // 2)
+            q, k = fused_qk_norm_rope(
+                q.view(B, T, self.n_head, self.hd),
+                k.view(B, T, self.n_kv_head, self.hd),
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos_2d,
+                sin_2d,
+                self.q_norm.eps,
+            )
+        else:
+            q = q.view(B, T, self.n_head, self.hd).transpose(1, 2)
+            k = k.view(B, T, self.n_kv_head, self.hd).transpose(1, 2)
+
+            # Apply QK norm
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+            if self.position_encoding == "rope":
+                if self.hd % 2:
+                    raise ValueError(f"RoPE requires an even head dimension, got {self.hd}")
+                cos, sin = self._rope_angles(rope_offset + T, x.device, q.dtype)
+                if rope_offset:
+                    cos = cos[:, :, rope_offset:rope_offset + T, :]
+                    sin = sin[:, :, rope_offset:rope_offset + T, :]
+                q = self._apply_rope(q, cos, sin)
+                k = self._apply_rope(k, cos, sin)
 
         if past_kv is not None:
             k = torch.cat((past_kv[0], k), dim=2)
@@ -548,13 +581,24 @@ class SwiGLU(nn.Module):
             self.w1 = nn.Linear(cfg.n_embd, hidden, bias=False)  # gate
             self.w2 = nn.Linear(cfg.n_embd, hidden, bias=False)  # up
         self.w3 = nn.Linear(hidden, cfg.n_embd, bias=False)  # down
+        self.fused_kernels = getattr(cfg, "fused_kernels", "off")
         self._compact_state: Optional[CompActState] = None
 
     def _act(self, x):
+        fk = self.fused_kernels
         if self.fused:
-            gate, up = _compact_linear(self.w12, x, self._compact_state).chunk(2, dim=-1)
+            gu = _compact_linear(self.w12, x, self._compact_state)
+            if fk in ("triton-all", "liger") and gu.is_cuda:
+                from fused_kernels import fused_swiglu_w12
+                return fused_swiglu_w12(gu, backend=fk)
+            gate, up = gu.chunk(2, dim=-1)
             return F.silu(gate) * up
-        return F.silu(_compact_linear(self.w1, x, self._compact_state)) * _compact_linear(self.w2, x, self._compact_state)
+        gate = _compact_linear(self.w1, x, self._compact_state)
+        up = _compact_linear(self.w2, x, self._compact_state)
+        if fk in ("triton-all", "liger") and gate.is_cuda:
+            from fused_kernels import fused_swiglu
+            return fused_swiglu(gate, up, backend=fk)
+        return F.silu(gate) * up
 
     def forward(self, x):
         if x.size(1) <= 4096:
@@ -566,10 +610,11 @@ class Block(nn.Module):
     def __init__(self, cfg, layer_index=0):
         super().__init__()
         self.mhc_streams = int(getattr(cfg, "mhc_streams", 1))
-        self.ln1 = RMSNorm(cfg.n_embd)
+        fk = getattr(cfg, "fused_kernels", "off")
+        self.ln1 = RMSNorm(cfg.n_embd, fused_kernels=fk)
         is_global = (layer_index + 1) % cfg.global_every == 0 or layer_index == cfg.n_layer - 1
         self.attn = Attention(cfg, local_window=0 if is_global else cfg.local_window)
-        self.ln2 = RMSNorm(cfg.n_embd)
+        self.ln2 = RMSNorm(cfg.n_embd, fused_kernels=fk)
         self.mlp = SwiGLU(cfg)
 
         # Optional KromHC / mHC hyper-connections (only created when mhc_streams > 1)
@@ -615,7 +660,7 @@ class GPT(nn.Module):
         self.wpe = (nn.Embedding(cfg.block_size, cfg.n_embd)
                     if cfg.position_encoding == "learned" else None)
         self.blocks = nn.Sequential(*[Block(cfg, i) for i in range(cfg.n_layer)])
-        self.ln_f = RMSNorm(cfg.n_embd)
+        self.ln_f = RMSNorm(cfg.n_embd, fused_kernels=getattr(cfg, "fused_kernels", "off"))
         self.lm_head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.wte.weight  # weight tying
         self.apply(self._init)
@@ -708,9 +753,19 @@ class GPT(nn.Module):
                 h = h.to(torch.get_autocast_dtype("cuda"))
             if h.dtype not in (torch.float16, torch.bfloat16):
                 raise RuntimeError("CCE requires FP16/BF16 activations or CUDA autocast")
-            nll = linear_cross_entropy(h, self.lm_head.weight, t, reduction="none", impl="cce",
-                                       filter_eps=None, filter_e_grad=False, filter_c_grad=False,
-                                       accum_e_fp32=True, accum_c_fp32=True)
+            import inspect
+            cce_sig = inspect.signature(linear_cross_entropy).parameters
+            cce_kwargs = {"reduction": "none", "impl": "cce"}
+            for k, v in (
+                ("filter_eps", None),
+                ("filter_e_grad", False),
+                ("filter_c_grad", False),
+                ("accum_e_fp32", True),
+                ("accum_c_fp32", True),
+            ):
+                if k in cce_sig:
+                    cce_kwargs[k] = v
+            nll = linear_cross_entropy(h, self.lm_head.weight, t, **cce_kwargs)
             if m is None:
                 return nll.mean()
             return (nll * m.float()).sum() / m.sum().clamp(min=1)
@@ -773,19 +828,46 @@ class GPT(nn.Module):
         if self.mhc_streams > 1:
             x = x.unsqueeze(2).expand(B, T, self.mhc_streams, x.size(-1)).contiguous()
         new_kv = [] if use_cache else None
-        for i, block in enumerate(self.blocks):
-            layer_past = past_kv[i] if past_kv is not None else None
-            if use_cache:
-                x, present = block(x, past_kv=layer_past, use_cache=True, pos_offset=pos_offset)
-                new_kv.append(present)
-            elif self.training and self.checkpoint_stride and i % self.checkpoint_stride == 0:
-                # recompute this block in backward instead of storing its activations
-                x = checkpoint(block, x, use_reentrant=False)
-            else:
-                x = block(x)
-        if self.mhc_streams > 1:
-            x = x.mean(dim=2)
-        x = self.ln_f(x)
+        use_fused_resid = (
+            getattr(self.cfg, "fused_kernels", "off") in ("triton", "triton-all")
+            and not use_cache
+            and self.mhc_streams == 1
+            and x.is_cuda
+            and not (self.training and self.checkpoint_stride)
+        )
+        if use_fused_resid:
+            from fused_kernels import fused_rms_norm, fused_add_rms_norm
+            n_blocks = len(self.blocks)
+            h_norm = fused_rms_norm(x, self.blocks[0].ln1.weight, self.blocks[0].ln1.eps, backend=self.cfg.fused_kernels)
+            for i, block in enumerate(self.blocks):
+                a = block.attn(h_norm)
+                x, h_norm = fused_add_rms_norm(
+                    x, a, block.ln2.weight, block.resid_scale, block.ln2.eps, backend=self.cfg.fused_kernels
+                )
+                m = block.mlp(h_norm)
+                if i + 1 < n_blocks:
+                    nxt_ln = self.blocks[i + 1].ln1
+                    x, h_norm = fused_add_rms_norm(
+                        x, m, nxt_ln.weight, block.resid_scale, nxt_ln.eps, backend=self.cfg.fused_kernels
+                    )
+                else:
+                    _, x = fused_add_rms_norm(
+                        x, m, self.ln_f.weight, block.resid_scale, self.ln_f.eps, backend=self.cfg.fused_kernels
+                    )
+        else:
+            for i, block in enumerate(self.blocks):
+                layer_past = past_kv[i] if past_kv is not None else None
+                if use_cache:
+                    x, present = block(x, past_kv=layer_past, use_cache=True, pos_offset=pos_offset)
+                    new_kv.append(present)
+                elif self.training and self.checkpoint_stride and i % self.checkpoint_stride == 0:
+                    # recompute this block in backward instead of storing its activations
+                    x = checkpoint(block, x, use_reentrant=False)
+                else:
+                    x = block(x)
+            if self.mhc_streams > 1:
+                x = x.mean(dim=2)
+            x = self.ln_f(x)
         if targets is not None:
             if loss_last_n is not None:
                 x, targets = x[:, -loss_last_n:], targets[:, -loss_last_n:]

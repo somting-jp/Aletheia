@@ -1,25 +1,34 @@
 # Benchmarks
 
+> **Important (`gpu-unlock-ada` note):** All RTX 4060 Ti 8 GB numbers in this file were measured with **`gpu-unlock-ada` active** (BF16 half-rate Tensor Core cap lifted: **~76 TFLOP/s burst** / **~58.5 TFLOP/s sustained @ 160 W**, **~63.3 TFLOP/s sustained @ 176 W** stock vBIOS max). Stock RTX 4060 Ti cards are capped around **~43–47 TFLOP/s peak BF16** and will see lower training throughput. No stock-card training tok/s numbers are estimated here.
+
 All measurements below were collected on a single consumer GPU with no multi-GPU sharding or cloud hardware.
 
 ## Hardware & Environment
 
 | Component | Spec |
 | --- | --- |
-| GPU | NVIDIA GeForce RTX 4060 Ti (Ada Lovelace, `sm_89`, 34 SMs) |
+| GPU | NVIDIA GeForce RTX 4060 Ti (Ada Lovelace, `sm_89`, 34 SMs, `gpu-unlock-ada` active) |
 | VRAM | 8.24 GB total (~6.2–6.5 GB usable alongside desktop) |
+| Power Limit | 160 W default / 176 W stock vBIOS max (noted per section below) |
 | PyTorch / CUDA / Triton | `2.15.0+cu132` / CUDA `13.2` / Triton `3.9.0` |
 | `torchao` | `0.18.0` |
-| Model | `287m` preset (24L / 16H / 4 KVH / 1024d, SwiGLU, GQA, FP32 RoPE, weight-tied, vocab 16,384, `287,363,072` params) |
+| Presets Measured | `287m` (24L / 16H / 4 KVH / 1024d, `287,363,072` params) and `350m` (26L / 16H / 4 KVH / 1024d, `~350.8M` params) — SwiGLU, GQA, FP32 RoPE, weight-tied, vocab 16,384 |
 | Data Loader | Async sequential `--slab-pool` (~0.24–0.33 ms/step I/O) |
 | SDPA Backends | `FLASH_ATTENTION` (selected by default), `CUDNN_ATTENTION`, `EFFICIENT_ATTENTION`, `MATH` |
 
-### Measured Hardware GEMM Ceiling (`4096 × 1024 × 5632`)
+### Measured Hardware GEMM Ceiling (burst vs sustained, `gpu-unlock-ada` active)
 
-| Precision | Time | Throughput | Theoretical 6N Ceiling (`287.4M`) |
-| --- | ---: | ---: | ---: |
-| BF16 Tensor Cores | 0.644 ms | 73.4 TFLOPs | 42,559 tok/s |
-| FP8 E4M3 (`_scaled_mm`) | 0.408 ms | 115.7 TFLOPs (`1.58×`) | ~67,000 tok/s |
+Keep **burst** single-GEMM numbers separate from **sustained** multi-second burn numbers (power-throttled):
+
+| Measurement Type | Shape / Power | Time | Throughput |
+| --- | --- | ---: | ---: |
+| Burst BF16 Tensor Cores (`287m` MLP shape) | `4096 × 1024 × 5632` | 0.644 ms | 73.4 TFLOP/s |
+| Burst BF16 Tensor Cores (`350m` MLP shape) | `4096 × 1024 × 3328` | 0.367 ms | 76.1 TFLOP/s |
+| Burst FP8 E4M3 (`_scaled_mm`) | `4096 × 1024 × 5632` | 0.408 ms | 115.7 TFLOP/s (`1.58×`) |
+| Sustained BF16 burn (12 s, `gpu_xray.py`) | `4096 × 1024 × 3328` @ **176 W** cap | avg 168.0 W / p50 175.6 W | **60.6 TFLOP/s** |
+
+> Note: `--fuse-mlp` is **opt-in** and changes the checkpoint parameter layout (`w1+w2` → `w12`); unfused and fused checkpoints are not interchangeable. `--fused-kernels` keeps the exact same checkpoint layout as `off`. `--fp8-cached` uses `torch._scaled_mm` via a custom autograd function and may fall back / graph-break under `torch.compile` (Dynamo).
 
 ### Micro-Benchmarks
 
@@ -36,7 +45,31 @@ All measurements below were collected on a single consumer GPU with no multi-GPU
 
 ---
 
-## Short-Context Pretraining (`block_size=512`, Muon `ns=5`)
+## Fused Triton Kernels & `adafactor-sr` (`gpu-unlock-ada`, `b8×16`, `seq_len=512`)
+
+Full `train.py --bench-current` measurements (`65,536 tok/step`, `--weight-dtype bf16 --optimizer adafactor-sr --checkpoint none --compile`, **unfused MLP** — identical checkpoint layout across `off` / `triton` / `triton-all`). Measured via `benchmarks/bench_fused.py` at **160 W** power limit (real data).
+
+### `350m` Preset (`--loss-backend fused-ce`, `b8×16`, `seq_len=512`, 160 W)
+
+| `--fused-kernels` | tok/s | Step Time | Peak VRAM (alloc / resv) | 7.16B ETA |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 17,966 | 3.648 s | 5.62 / 5.66 GB | 110.8 h |
+| `triton` | 18,693 | 3.506 s | 5.62 / 5.73 GB | 106.5 h |
+| **`triton-all`** | **18,733** | **3.498 s** | **5.62 / 5.66 GB** | **106.2 h** |
+
+At **176 W** stock vBIOS max (`benchmarks/gpu_xray.py`, `350m`, `b8×16`, `seq_len=512`, `--fused-kernels triton-all --optimizer adafactor-sr --compile`): **18,839 tok/s** (3.479 s/step, avg 165.5 W, `sw_power_cap` 92%).
+
+### `287m` Preset (`--loss-backend chunked`, `b8×16`, `seq_len=512`, 160 W)
+
+| `--fused-kernels` | tok/s | Step Time | Peak VRAM (alloc / resv) | 7.16B ETA |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 20,994 | 3.122 s | 4.79 / 4.82 GB | 94.8 h |
+| `triton` | 22,253 | 2.945 s | 4.79 / 4.86 GB | 89.4 h |
+| **`triton-all`** | **22,356** | **2.932 s** | **4.81 / 4.84 GB** | **89.0 h** |
+
+---
+
+## Short-Context Pretraining — `287m` (`block_size=512`, Muon `ns=5`)
 
 Steady-state measurements after `torch.compile` warmup (`--fuse-mlp --compile --slab-pool`). Excludes periodic validation and checkpoint writes.
 
@@ -52,7 +85,7 @@ Steady-state measurements after `torch.compile` warmup (`--fuse-mlp --compile --
 | **`--fp8-cached`** (weight cache once/step) | `b4×32` (65,536) | 23,676 | 2.768 s | 4.56 GB | 140.8 h | +16.2% (−22.9 h) |
 | **`--fp8-cached`** (weight cache once/step) | **`b6×21` (64,512)** | **24,611** | **2.621 s** | **5.34 GB** | **135.4 h** | **+20.8% (−28.3 h)** |
 
-### Baseline Step Breakdown (`profile_step.py`, `b4×16`, `block_size=512`)
+### Baseline Step Breakdown (`benchmarks/profile_step.py`, `b4×16`, `block_size=512`)
 
 | Stage | Time / Step | Share |
 | --- | ---: | ---: |
@@ -68,7 +101,7 @@ Steady-state measurements after `torch.compile` warmup (`--fuse-mlp --compile --
 
 ## Architecture Variants (`block_size=1024`, `--fuse-mlp --compile`)
 
-Measured via `bench_compare.py --bench-only`.
+Measured via `benchmarks/bench_compare.py --bench-only`.
 
 | Variant | tok/s | Peak VRAM (alloc) | Notes |
 | --- | ---: | ---: | --- |
@@ -100,7 +133,7 @@ Measured on `287m` (`batch=1`, `32,768` tokens/micro-step). Hybrid sliding-windo
 
 ```bash
 # Exact steady-state step breakdown
-python profile_step.py --label baseline --block-size 512 --batch-size 4 --accum-steps 16
+python benchmarks/profile_step.py --label baseline --block-size 512 --batch-size 4 --accum-steps 16
 
 # Fastest short-context pretraining command (24.6k tok/s on RTX 4060 Ti)
 python train.py --data-dir data/pretrain-12b-plus-python-edu --ckpt-dir checkpoints/run1 --preset 287m --position-encoding rope --block-size 512 --batch-size 6 --accum-steps 21 --checkpoint none --optimizer muon --weight-dtype bf16 --fuse-mlp --compile --fp8-cached --slab-pool
@@ -109,5 +142,5 @@ python train.py --data-dir data/pretrain-12b-plus-python-edu --ckpt-dir checkpoi
 python train.py --data-dir data/pretrain-12b-plus-python-edu --ckpt-dir checkpoints/run32k --preset 287m --position-encoding rope --block-size 32768 --batch-size 1 --accum-steps 1 --checkpoint full --no-offload-activations --local-window 1024 --global-every 8 --local-backend flex --optimizer muon --weight-dtype bf16 --fuse-mlp --slab-pool
 
 # Baseline vs KromHC vs CompAct comparison
-python bench_compare.py --bench-only
+python benchmarks/bench_compare.py --bench-only
 ```

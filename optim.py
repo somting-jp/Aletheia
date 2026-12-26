@@ -112,13 +112,15 @@ class DeviceAdafactor(torch.optim.Optimizer):
 
     def __init__(self, params, lr, beta2_decay=-0.8, eps=1e-30,
                  eps2=1e-3, clip_threshold=1.0, weight_decay=0.0,
-                 stochastic_rounding=True):
+                 stochastic_rounding=True, fused_sr=True):
         if lr <= 0 or eps <= 0 or eps2 <= 0 or clip_threshold <= 0 or weight_decay < 0:
             raise ValueError("lr, eps, eps2, clip_threshold must be positive and weight_decay >= 0")
         super().__init__(params, dict(lr=lr, beta2_decay=beta2_decay, eps=eps,
                                       eps2=eps2, clip_threshold=clip_threshold,
                                       weight_decay=weight_decay))
         self.stochastic_rounding = stochastic_rounding
+        self.fused_sr = fused_sr
+        self._sr_step = 0
         self._noise = None
 
     def load_state_dict(self, state_dict):
@@ -184,6 +186,11 @@ class DeviceAdafactor(torch.optim.Optimizer):
                         param.mul_(1.0 - lr * wd)
                     param.addcmul_(update, alpha.expand_as(update), value=-1)
                 else:
+                    if self.fused_sr and self.stochastic_rounding and param.dtype == torch.bfloat16:
+                        self._sr_step += 1
+                        wd_factor = 1.0 - lr * wd if wd else 1.0
+                        if _triton_sr_apply_dev_alpha(param, update, alpha, wd_factor, self._sr_step * 9973):
+                            continue
                     value = param.float()
                     if wd:
                         value.mul_(1.0 - lr * wd)
@@ -245,6 +252,28 @@ if _HAS_TRITON:
         tl.store(p_ptr + offs, safe.to(tl.bfloat16), mask=mask)
 
 
+if _HAS_TRITON:
+    @triton.jit
+    def _sr_apply_dev_alpha_kernel(
+        p_ptr, u_ptr, alpha_ptr, n_elements,
+        wd_factor, seed,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(u_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        alpha = tl.load(alpha_ptr).to(tl.float32)
+        x = p * wd_factor - alpha * u
+        bits = x.to(tl.uint32, bitcast=True)
+        noise = (tl.randint(seed, offs) & 0xFFFF).to(tl.uint32)
+        rounded = ((bits + noise) & 0xFFFF0000).to(tl.float32, bitcast=True)
+        is_fin = (bits & 0x7F800000) != 0x7F800000
+        safe = tl.where(is_fin, rounded, x)
+        tl.store(p_ptr + offs, safe.to(tl.bfloat16), mask=mask)
+
+
 @torch.no_grad()
 def _triton_sr_apply(p: torch.Tensor, delta_bf16: torch.Tensor, wd_factor: float, step_scale: float, seed: int) -> bool:
     if not (_HAS_TRITON and p.is_cuda and p.dtype == torch.bfloat16 and p.is_contiguous() and delta_bf16.is_contiguous()):
@@ -253,6 +282,35 @@ def _triton_sr_apply(p: torch.Tensor, delta_bf16: torch.Tensor, wd_factor: float
     BLOCK = 1024
     grid = (triton.cdiv(n, BLOCK),)
     _sr_apply_kernel[grid](p, delta_bf16, n, wd_factor, step_scale, seed, BLOCK=BLOCK)
+    return True
+
+
+@torch.no_grad()
+def _triton_sr_apply_dev_alpha(
+    p: torch.Tensor,
+    update: torch.Tensor,
+    alpha_scalar: torch.Tensor,
+    wd_factor: float,
+    seed: int,
+) -> bool:
+    """Fused in-place BF16 update + stochastic rounding with a 1-element device alpha scalar."""
+    if not (
+        _HAS_TRITON
+        and p.is_cuda
+        and p.dtype == torch.bfloat16
+        and p.is_contiguous()
+        and update.is_contiguous()
+        and update.is_cuda
+        and update.numel() == p.numel()
+        and alpha_scalar.is_cuda
+        and alpha_scalar.numel() == 1
+        and alpha_scalar.is_contiguous()
+    ):
+        return False
+    n = p.numel()
+    BLOCK = 1024
+    grid = (triton.cdiv(n, BLOCK),)
+    _sr_apply_dev_alpha_kernel[grid](p, update, alpha_scalar, n, wd_factor, seed, BLOCK=BLOCK)
     return True
 
 

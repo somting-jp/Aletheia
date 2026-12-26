@@ -113,15 +113,17 @@ def auto_pretrain_config(preset, vram_gb, bf16_supported, bnb_available,
     med_ctx = block_size >= 4096
 
     # Weight storage dtype: FP32 master weights avoid BF16 ULP underflow late in decay
-    # whenever VRAM comfortably allows it; 8GB cards need pure BF16 weights for 775m+.
+    # whenever VRAM comfortably allows it; 8GB cards need pure BF16 weights for 775m+,
+    # and for <= 350M on <15GB cards BF16 + adafactor-sr avoids selective checkpointing (+42% tok/s).
     if not bf16_supported:
         weight_dtype = "fp32"  # FP16 AMP always keeps FP32 master weights
     elif huge_requested:
         weight_dtype = "bf16"
     elif large_requested:
         weight_dtype = "bf16" if (vram_gb < 15.0 or long_ctx) else "fp32"
+    elif preset in ("medium", "350m", "287m") and vram_gb < 15.0:
+        weight_dtype = "bf16"
     else:
-        # <= 350M models: FP32 master weights fit in 8GB alongside 8-bit/Adafactor/AdamW
         weight_dtype = "bf16" if long_ctx else "fp32"
 
     # Optimizer choice: prefer AdamW / 8-bit AdamW whenever it fits comfortably
@@ -135,10 +137,14 @@ def auto_pretrain_config(preset, vram_gb, bf16_supported, bnb_available,
         else:
             optimizer = "adafactor"
     elif preset in ("medium", "350m", "287m"):
-        if vram_gb >= 11.5 or not bnb_available:
-            optimizer = "adamw" if vram_gb >= 11.5 else "adafactor"
-        else:
+        if vram_gb >= 11.5 and bnb_available and vram_gb < 15.0 and not bf16_supported:
             optimizer = "adamw8bit"
+        elif vram_gb >= 15.0:
+            optimizer = "adamw"
+        elif bf16_supported:
+            optimizer = "adafactor-sr"
+        else:
+            optimizer = "adamw8bit" if bnb_available else "adafactor"
     else:
         optimizer = "adamw"
 
@@ -155,7 +161,7 @@ def auto_pretrain_config(preset, vram_gb, bf16_supported, bnb_available,
         else:
             checkpoint = "full"
     elif preset in ("medium", "350m", "287m"):
-        checkpoint = "none" if vram_gb >= 15.0 else "selective"
+        checkpoint = "none" if (vram_gb >= 15.0 or bf16_supported) else "selective"
     else:
         checkpoint = "none"
 
@@ -163,15 +169,26 @@ def auto_pretrain_config(preset, vram_gb, bf16_supported, bnb_available,
     if long_ctx or med_ctx:
         batch_size = 1
         accum_steps = 1 if long_ctx else 4
+    elif huge_requested:
+        if vram_gb >= 28.0:
+            batch_size, accum_steps = 4, 4
+        elif vram_gb >= 15.0:
+            batch_size, accum_steps = 2, 8
+        else:
+            batch_size, accum_steps = 1, 16
     elif large_requested:
-        if vram_gb >= 20.0:
+        if vram_gb >= 28.0:
+            batch_size, accum_steps = 12, 2
+        elif vram_gb >= 20.0:
             batch_size, accum_steps = 8, 2
         elif vram_gb >= 11.5:
             batch_size, accum_steps = 4, 4
         else:
             batch_size, accum_steps = 8, 2  # validated 4,572 tok/s @ 3.61 GB on 4060 Ti 8GB
     elif preset in ("medium", "350m", "287m"):
-        if vram_gb >= 15.0:
+        if vram_gb >= 28.0:
+            batch_size, accum_steps = 12, 3
+        elif vram_gb >= 15.0:
             batch_size, accum_steps = 8, 4
         else:
             batch_size, accum_steps = 4, 8

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -94,9 +95,37 @@ COOLDOWN_SOURCES = [
      "budget": 50_000_000, "enabled": False},
 ]
 
+# SmolLM2-style high-signal English web mix: 60% FineWeb-Edu + 40% DCLM-Baseline
+SMOLLM_EN_SOURCES = [
+    {"name": "fineweb-edu", "repo": "HuggingFaceFW/fineweb-edu",
+     "config": "sample-10BT", "field": "text",
+     "license": "ODC-BY", "budget": 600_000_000, "enabled": True},
+    {"name": "dclm", "repo": "mlfoundations/dclm-baseline-1.0-parquet",
+     "config": None, "field": "text",
+     "license": "CC-BY-4.0; review upstream terms", "budget": 400_000_000, "enabled": True},
+]
+
+# SmolLM2-style English + Python + FineMath-4plus mix (45/30/15/10)
+SMOLLM_EN_STEM_SOURCES = [
+    {"name": "fineweb-edu", "repo": "HuggingFaceFW/fineweb-edu",
+     "config": "sample-10BT", "field": "text",
+     "license": "ODC-BY", "budget": 450_000_000, "enabled": True},
+    {"name": "dclm", "repo": "mlfoundations/dclm-baseline-1.0-parquet",
+     "config": None, "field": "text",
+     "license": "CC-BY-4.0; review upstream terms", "budget": 300_000_000, "enabled": True},
+    {"name": "python-edu", "repo": "HuggingFaceTB/smollm-corpus",
+     "config": "python-edu", "field": "text",
+     "license": "Software Heritage / review upstream", "budget": 150_000_000, "enabled": True},
+    {"name": "finemath-4plus", "repo": "HuggingFaceTB/finemath",
+     "config": "finemath-4plus", "field": "text",
+     "license": "ODC-BY; review upstream terms", "budget": 100_000_000, "enabled": True},
+]
+
 MIX_PRESETS = {
     "default": SOURCES,
     "cooldown": COOLDOWN_SOURCES,
+    "smollm-en": SMOLLM_EN_SOURCES,
+    "smollm-en-stem": SMOLLM_EN_STEM_SOURCES,
 }
 
 CHUNK_TOKENS = 4_000_000           # flush every ~4M tokens: 16MB ids buffer, bounded RAM
@@ -361,7 +390,9 @@ def main():
     ap.add_argument("--vocab-size", type=int, default=16384)
     ap.add_argument("--tokens", type=float, default=3e9, help="total token budget")
     ap.add_argument("--mix", choices=tuple(MIX_PRESETS), default="default",
-                    help="source weight preset: 'default' (Stage 1) or 'cooldown' (Stage 2 WSD high-quality + 20%% Python-Edu)")
+                    help="source weight preset: default, cooldown, smollm-en (60/40 Edu+DCLM), smollm-en-stem")
+    ap.add_argument("--tok", default=None,
+                    help="reuse an existing SentencePiece tok.model instead of training a new tokenizer")
     ap.add_argument("--custom", nargs="*", default=[],
                     help="local custom dataset file(s) or dir(s) (.txt/.md/.jsonl/.json/.parquet)")
     ap.add_argument("--custom-tokens", type=float, default=0,
@@ -393,6 +424,12 @@ def main():
     sources = resolve_sources(args)
 
     state = None if args.fresh else load_state(state_path)
+    if args.tok:
+        _tok_probe_path = Path(args.tok)
+        if not _tok_probe_path.is_file():
+            raise SystemExit(f"--tok file not found: {_tok_probe_path}")
+        args.vocab_size = Tokenizer(_tok_probe_path).vocab_size
+
     if state is None:
         if not args.force and (out / "train_ids.bin").exists():
             raise SystemExit(
@@ -453,7 +490,18 @@ def main():
 
     tok = None
     buffered = []
-    if state["tokenizer_ready"]:
+    if args.tok and not state["tokenizer_ready"]:
+        src_tok = Path(args.tok)
+        if not src_tok.is_file():
+            raise SystemExit(f"--tok file not found: {src_tok}")
+        if src_tok.resolve() != tok_path.resolve():
+            shutil.copy2(src_tok, tok_path)
+        tok = Tokenizer(tok_path)
+        state["vocab_size"] = tok.vocab_size
+        state["tokenizer_ready"] = True
+        save_state(state_path, state)
+        print(f"[tok] copied and reusing {src_tok} -> {tok_path} (vocab {tok.vocab_size})")
+    elif state["tokenizer_ready"]:
         tok = Tokenizer(tok_path)
         print(f"[tok] reusing {tok_path} (vocab {tok.vocab_size})")
     else:

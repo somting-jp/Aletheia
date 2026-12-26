@@ -64,6 +64,8 @@ try:
 except Exception:
     _dynamo = None
 
+from dashboard import Dashboard, fmt_time
+from window_source import SyntheticSource, WindowSource
 from data import Tokenizer
 from model import Block, GPT, GPTConfig, PRESETS, generate
 from optim import create_optimizer
@@ -80,479 +82,7 @@ from runtime_utils import (
     restore_rng_state,
 )
 
-APP_NAME = "ALETHEIA"   # shown in the dashboard header
-RESET = "\033[0m"; BOLD = "\033[1m"; DIM = "\033[2m"
-def fg(n): return f"\033[38;5;{n}m"
-def bg(n): return f"\033[48;5;{n}m"
-
-# green-on-black palette: dark -> bright "matrix" ramp
-GRAD = (22, 28, 34, 40, 46, 82, 118)
-LIME, MINT, MOSS, FOREST = 118, 156, 34, 22
-INK, DIMINK, FAINT, TRACK = 252, 108, 65, 236
-GREEN, YELLOW, RED = 46, 214, 196      # YELLOW/RED only used for the VRAM safety readout
-
-ANSI_RE = re.compile(r"\033\[[0-9;]*m")
-def vislen(s): return len(ANSI_RE.sub("", s))
-def pad(s, w):
-    gap = w - vislen(s)
-    return s + " " * gap if gap > 0 else s
-
-SPIN = "⠋⠙⠹⠸⠴⠦⠧⠇⠏"
-BLOCKS = "▁▂▃▄▅▆▇█"
 STRIDES = {"none": 0, "selective": 2, "full": 1}
-
-
-def grad(i, n):
-    """colour for cell i of n along the green ramp"""
-    return GRAD[min(len(GRAD) - 1, int(i / max(1, n - 1) * (len(GRAD) - 1)))]
-
-
-def sparkline(vals, width=30):
-    vals = list(vals)[-width:]
-    if len(vals) < 2:
-        return fg(FAINT) + "·" * width + RESET
-    lo, hi = min(vals), max(vals)
-    rng = (hi - lo) or 1.0
-    out = []
-    for v in vals:
-        lvl = max(0, min(7, int((v - lo) / rng * 7)))
-        out.append(fg(GRAD[lvl * (len(GRAD) - 1) // 7]) + BLOCKS[lvl])
-    return "".join(out) + RESET
-
-
-def bar(frac, width, color=None):
-    """smooth gradient bar; pass color to force a single colour (e.g. VRAM)"""
-    frac = max(0.0, min(1.0, frac))
-    filled = frac * width
-    full = int(filled)
-    parts = " ▏▎▍▌▋▊▉█"
-    s = ""
-    for i in range(full):
-        s += fg(color if color is not None else grad(i, width)) + "█"
-    if full < width:
-        s += fg(color if color is not None else grad(full, width)) + parts[int((filled - full) * 8)]
-        s += fg(TRACK) + "░" * (width - full - 1)
-    return s + RESET
-
-
-def trend(hist):
-    h = list(hist)
-    if len(h) < 8:
-        return fg(FAINT) + "·" + RESET
-    half = len(h) // 2
-    a, b = sum(h[:half]) / half, sum(h[half:]) / (len(h) - half)
-    if b < a * 0.995: return fg(GREEN) + BOLD + "▼" + RESET
-    if b > a * 1.005: return fg(DIMINK) + "▲" + RESET
-    return fg(MOSS) + "▬" + RESET
-
-
-def vram_info(frac):
-    if frac < 0.85: return GREEN, "NORMAL"
-    if frac < 0.95: return YELLOW, "HIGH"
-    return RED, "CRITICAL"
-
-
-def fmt_time(s):
-    s = max(0, int(s))
-    return f"{s // 3600}h {(s % 3600) // 60:02d}m"
-
-
-class Dashboard:
-    def __init__(self, cfg, params, target_tokens, tag, enabled=True, elapsed_offset=0.0):
-        self.cfg, self.params, self.target, self.tag = cfg, params, target_tokens, tag
-        self.enabled = enabled
-        self.W = max(60, min(shutil.get_terminal_size().columns - 2, 78))
-        self.hist = deque(maxlen=60)
-        self.frame = 0
-        self.sample = ""
-        self.t0 = time.time() - elapsed_offset
-        self._saved_err = None
-        self._tty = None
-        self.banner = None
-        self._last = None
-        self.info = {}   # extra diagnostics shown in METRICS (grad stats, EMA compare, health)
-        if enabled:
-            # no echo / no line buffering: typing or scrolling can't paint text into the UI
-            try:
-                import termios
-                fd = sys.stdin.fileno()
-                old = termios.tcgetattr(fd)
-                new = termios.tcgetattr(fd)
-                new[3] &= ~(termios.ECHO | termios.ICANON)   # keep ISIG so Ctrl+C still works
-                termios.tcsetattr(fd, termios.TCSANOW, new)
-                self._tty = (termios, fd, old)
-            except Exception:
-                self._tty = None
-            # stray warnings (torch/triton/compile workers) would scribble over the TUI:
-            # send fd 2 to a log file while the dashboard is up
-            try:
-                sys.stderr.flush()
-                self._saved_err = os.dup(2)
-                log_fd = os.open("train_stderr.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-                try:
-                    os.dup2(log_fd, 2)
-                finally:
-                    os.close(log_fd)
-            except OSError:
-                self._saved_err = None
-            sys.stdout.write("\033[?1049h\033[?1007l\033[?1000l\033[2J\033[?25l"); sys.stdout.flush()
-
-    def panel(self, title, body):
-        W = self.W
-        rows = [fg(MOSS) + "╭" + fg(LIME) + BOLD + f"─{title} " + RESET
-                + fg(MOSS) + "─" * max(0, W - 4 - vislen(title)) + "╮" + RESET]
-        for line in body:
-            rows.append(fg(MOSS) + "│" + RESET + pad(line, W - 2) + fg(MOSS) + "│" + RESET)
-        rows.append(fg(MOSS) + "╰" + "─" * (W - 2) + "╯" + RESET)
-        return rows
-
-    def draw(self, st, mx, loss, lr, tps, eta, vfrac, vgb, vpeak, vtotal, val, best, done,
-             vlive=0.0, vresv=0.0):
-        if not self.enabled:
-            return
-        self._last = (st, mx, loss, lr, tps, eta, vfrac, vgb, vpeak, vtotal, val, best, done, vlive, vresv)
-        try:
-            self._draw(*self._last)
-        except Exception as e:  # the UI must never kill a training run
-            self.close(); self.enabled = False
-            print(f"[train] dashboard disabled after error: {e!r}", flush=True)
-
-    def notify(self, text):
-        """show a banner right now (used by Ctrl+C / save) and repaint the last frame"""
-        self.banner = text
-        if self.enabled and self._last is not None:
-            try:
-                self._draw(*self._last)
-            except Exception:
-                pass
-
-    def _draw(self, st, mx, loss, lr, tps, eta, vfrac, vgb, vpeak, vtotal, val, best, done, vlive, vresv):
-        self.frame += 1
-        W0 = max(60, min(shutil.get_terminal_size().columns - 2, 78))
-        if W0 != self.W:  # terminal was resized: redraw cleanly
-            self.W = W0; sys.stdout.write("\033[2J")
-        W = self.W; bw = W - 40
-        spin = fg(GRAD[self.frame % len(GRAD)]) + BOLD + SPIN[self.frame % len(SPIN)] + RESET
-        live = fg(GREEN if (self.frame // 2) % 2 == 0 else MOSS) + "●" + RESET
-        lab = lambda s: f"{fg(DIMINK)}{s}{RESET}"
-        val_ = lambda s: f"{fg(INK)}{s}{RESET}"
-
-        title = "".join(fg(grad(i, max(2, len(APP_NAME)))) + c for i, c in enumerate(APP_NAME)) + RESET
-        rows = []
-        if self.banner:
-            rows += self.panel(" ⏻ STOPPING ", [
-                f" {bg(FOREST)}{fg(LIME)}{BOLD} {self.banner} {RESET}"])
-        rows += self.panel(f" ◆ {title}{fg(LIME)}{BOLD} · {self.cfg.n_layer}L/{self.cfg.n_head}H/{self.cfg.n_embd}d ", [
-            f" {live} {fg(GREEN)}{BOLD}TRAINING{RESET}   "
-            f"{lab('params')} {val_(f'{self.params/1e6:.1f}M')}   "
-            f"{lab('vocab')} {val_(self.cfg.vocab_size)}   "
-            f"{lab('lr')} {val_(f'{lr:.1e}')}",
-            f" {fg(FAINT)}{self.tag}{RESET}{fg(FAINT)}  ·  {time.strftime('%H:%M:%S')}{RESET}"])
-
-        frac = st / mx if mx else 0
-        rows += self.panel(" PROGRESS ", [
-            f" {bar(frac, bw)} {fg(LIME)}{BOLD}{frac*100:5.1f}%{RESET}",
-            f" {spin} {lab('step')} {val_(f'{st:,}/{mx:,}')}   "
-            f"{lab('tokens')} {val_(f'{done/1e9:.3f}B/{self.target/1e9:.2f}B')}",
-            f"   {lab('elapsed')} {val_(fmt_time(time.time()-self.t0))}   "
-            f"{lab('ETA')} {fg(LIME)}{fmt_time(eta)}{RESET}"])
-
-        vs = val_(f"{val:.4f}") if val is not None else fg(FAINT) + "  —  " + RESET
-        metrics = [
-            f" {lab('loss ')} {fg(LIME)}{BOLD}{loss:.4f}{RESET} {trend(self.hist)}  {sparkline(self.hist, W - 40)}",
-            f" {lab('val  ')} {vs}   {lab('best')} {fg(LIME)}{BOLD}{best:.4f}{RESET}{fg(GREEN) + ' ★' + RESET if (val is not None and val <= best) else ''}   "
-            f"{lab('speed')} {fg(GREEN)}{BOLD}{tps/1000:.1f}k{RESET} {lab('tok/s')}"]
-        inf = self.info
-        if inf.get("val_raw") is not None and inf.get("val_ema") is not None:
-            vr, ve = inf["val_raw"], inf["val_ema"]
-            win = ve <= vr
-            metrics.append(
-                f" {lab('ema  ')} {lab('raw')} {val_(f'{vr:.4f}')}  {lab('ema')} {val_(f'{ve:.4f}')}  "
-                f"{fg(GREEN if win else YELLOW)}{BOLD}{'EMA wins' if win else 'raw wins'} "
-                f"{abs(ve - vr) / max(vr, 1e-9) * 100:.1f}%{RESET}")
-        g = inf.get("grad")
-        if g:
-            metrics.append(
-                f" {lab('grad ')} {lab('pre')} {val_(f'{g[0]:.2f}')} {lab('post')} {val_(f'{g[1]:.2f}')} "
-                f"{lab('max')} {val_(f'{g[2]:.1f}')} {lab('clip')} {val_(f'{g[3]:.0f}%')} {lab('skip')} {val_(g[5])}")
-        h = inf.get("health")
-        if h:
-            sc, ni, ow, mp = h
-            metrics.append(
-                f" {lab('health')} {fg(YELLOW if sc else GREEN)}spikes {sc}{RESET} · "
-                f"{fg(YELLOW if ni >= ow else GREEN)}val stall {ni}/{ow}{RESET}"
-                + (f" · {lab('mask')} {val_(f'{mp:.0f}%')}" if mp is not None else ""))
-        rows += self.panel(" METRICS ", metrics)
-
-        vc, label = vram_info(vfrac)
-        rows += self.panel(" VRAM ", [
-            f" {bar(vfrac, bw, None if vc == GREEN else vc)} {fg(vc)}{BOLD}{vgb:.2f}{RESET}"
-            f"{lab(f'/{vtotal:.2f} GB')}",
-            f" {fg(vc)}{BOLD}● {label}{RESET}  {fg(FAINT)}live {vlive:.2f} · "
-            f"reserved {vresv:.2f} · peak {vpeak:.2f} GB{RESET}"])
-
-        if self.sample:
-            s = self.sample.replace("\n", " ")[: (W - 6) * 3]
-            lines = [s[i:i + W - 6] for i in range(0, len(s), W - 6)] or [""]
-            cur = fg(GREEN) + ("▌" if self.frame % 2 == 0 else " ") + RESET
-            body = [f" {fg(MINT)}{l}{RESET}" for l in lines]
-            body[-1] += cur
-            rows += self.panel(" SAMPLE ", body)
-        sys.stdout.write("\033[H" + "\n".join(rows) + "\n"); sys.stdout.flush()
-
-    def close(self):
-        if self.enabled:
-            sys.stdout.write("\033[?25h\033[?1049l"); sys.stdout.flush()
-            if self._tty is not None:
-                termios, fd, old = self._tty
-                try:
-                    termios.tcflush(fd, termios.TCIFLUSH)   # drop anything typed during the run
-                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
-                except Exception:
-                    pass
-                self._tty = None
-            if self._saved_err is not None:
-                os.dup2(self._saved_err, 2); os.close(self._saved_err); self._saved_err = None
-
-
-class WindowSource:
-    """Random windows over a corpus with HDD-friendly async slab pooling + double-buffered H2D DMA.
-
-    For small files (<= 134 MB), loads once sequentially into RAM.
-    For large files on HDD/SSD (e.g. 80 GB 20B-token binary), maintains an in-RAM pool of
-    shuffled 16 MB sequential slabs and prefetches the next slab asynchronously in a background
-    thread, eliminating random HDD seeks while preserving uniform corpus coverage.
-    """
-
-    def __init__(self, ids_path, mask_path, block, batch, device,
-                 use_slab_pool=False, slab_tokens=4_194_304, pool_slabs=8):
-        self.ids_path = str(ids_path)
-        self.mask_path = str(mask_path) if mask_path and os.path.exists(mask_path) else None
-        self.bs, self.batch = block, batch
-        self.slab_tokens = slab_tokens
-        self.pool_slabs = pool_slabs
-        self._prefetch_thread = None
-        self._prefetch_result = None
-        self._pool_ids = None
-        self._pool_mask = None
-
-        file_bytes = os.path.getsize(self.ids_path)
-        self.n = file_bytes // 4
-        assert self.n > block + 2, f"{ids_path} too small"
-
-        max_ram_preload_bytes = slab_tokens * pool_slabs * 4  # ~134 MB
-        if file_bytes <= max_ram_preload_bytes:
-            self.ids = np.fromfile(self.ids_path, dtype=np.int32)
-            self.mask = np.fromfile(self.mask_path, dtype=np.int32) if self.mask_path else None
-            self.mode = "ram"
-        elif use_slab_pool and self.n >= slab_tokens + block + 2:
-            self.ids = None
-            self.mask = None
-            self.mode = "slab"
-            self._init_slabs()
-        else:
-            self.ids = np.memmap(self.ids_path, dtype=np.int32, mode="r")
-            self.mask = np.memmap(self.mask_path, dtype=np.int32, mode="r") if self.mask_path else None
-            self.mode = "memmap"
-
-        self._hx = [torch.empty((batch, block), dtype=torch.long).pin_memory() for _ in range(2)]
-        self._hy = [torch.empty((batch, block), dtype=torch.long).pin_memory() for _ in range(2)]
-        self._dx = [torch.empty((batch, block), dtype=torch.long, device=device) for _ in range(2)]
-        self._dy = [torch.empty((batch, block), dtype=torch.long, device=device) for _ in range(2)]
-        self._ev = [torch.cuda.Event() for _ in range(2)]
-        self._slot = 0
-        if self.mask_path is not None:
-            self._hm = [torch.empty((batch, block), dtype=torch.long).pin_memory() for _ in range(2)]
-            self._dm = [torch.empty((batch, block), dtype=torch.long, device=device) for _ in range(2)]
-
-    def _read_slab(self, slab_idx):
-        start = int(slab_idx) * self.slab_tokens
-        count = min(self.slab_tokens + self.bs + 1, self.n - start)
-        with open(self.ids_path, "rb") as f:
-            f.seek(start * 4)
-            ids_arr = np.fromfile(f, dtype=np.int32, count=count)
-        mask_arr = None
-        if self.mask_path is not None:
-            with open(self.mask_path, "rb") as fm:
-                fm.seek(start * 4)
-                mask_arr = np.fromfile(fm, dtype=np.int32, count=count)
-        return ids_arr, mask_arr
-
-    def _init_slabs(self):
-        self._num_slabs = max(1, (self.n - self.bs - 1) // self.slab_tokens)
-        self._pool_n = min(self.pool_slabs, self._num_slabs)
-        self._slab_order = np.random.permutation(self._num_slabs).tolist()
-        self._slab_cursor = 0
-        self._replace_idx = 0
-        self._batches_in_slab = 0
-        self._swap_every = max(1, self.slab_tokens // max(1, self.batch * self.bs))
-
-        self._pool_ids = []
-        self._pool_mask = [] if self.mask_path is not None else None
-        for _ in range(self._pool_n):
-            idx = self._next_slab_id()
-            ids_arr, mask_arr = self._read_slab(idx)
-            self._pool_ids.append(ids_arr)
-            if self._pool_mask is not None:
-                self._pool_mask.append(mask_arr)
-        if self._num_slabs > self._pool_n:
-            self._start_prefetch()
-
-    def _next_slab_id(self):
-        if self._slab_cursor >= len(self._slab_order):
-            self._slab_order = np.random.permutation(self._num_slabs).tolist()
-            self._slab_cursor = 0
-        idx = self._slab_order[self._slab_cursor]
-        self._slab_cursor += 1
-        return idx
-
-    def _start_prefetch(self):
-        next_id = self._next_slab_id()
-
-        def _worker():
-            self._prefetch_result = self._read_slab(next_id)
-
-        self._prefetch_thread = threading.Thread(target=_worker, daemon=True)
-        self._prefetch_thread.start()
-
-    def _maybe_swap_slab(self):
-        if self._num_slabs <= self._pool_n:
-            return
-        self._batches_in_slab += 1
-        if self._batches_in_slab < self._swap_every:
-            return
-        self._batches_in_slab = 0
-        if self._prefetch_thread is not None:
-            self._prefetch_thread.join()
-            ids_arr, mask_arr = self._prefetch_result
-            self._prefetch_result = None
-            self._prefetch_thread = None
-            self._pool_ids[self._replace_idx] = ids_arr
-            if self._pool_mask is not None:
-                self._pool_mask[self._replace_idx] = mask_arr
-            self._replace_idx = (self._replace_idx + 1) % self._pool_n
-        self._start_prefetch()
-
-    def get_slab_state(self):
-        if self.mode != "slab":
-            return None
-        return {
-            "slab_order": self._slab_order,
-            "slab_cursor": self._slab_cursor,
-            "replace_idx": self._replace_idx,
-            "batches_in_slab": self._batches_in_slab,
-        }
-
-    def set_slab_state(self, state):
-        if self.mode != "slab" or not state:
-            return
-        order = state.get("slab_order")
-        if not order or len(order) != self._num_slabs:
-            return
-        self.close()
-        self._slab_order = list(order)
-        self._slab_cursor = int(state.get("slab_cursor", 0))
-        self._replace_idx = int(state.get("replace_idx", 0)) % self._pool_n
-        self._batches_in_slab = int(state.get("batches_in_slab", 0))
-        # Refill pool ending right before current cursor so resume continues smoothly
-        start_pos = max(0, self._slab_cursor - self._pool_n)
-        for slot_i in range(self._pool_n):
-            idx = self._slab_order[(start_pos + slot_i) % len(self._slab_order)]
-            ids_arr, mask_arr = self._read_slab(idx)
-            self._pool_ids[slot_i] = ids_arr
-            if self._pool_mask is not None:
-                self._pool_mask[slot_i] = mask_arr
-        if self._num_slabs > self._pool_n:
-            self._start_prefetch()
-
-    def close(self):
-        if self._prefetch_thread is not None:
-            self._prefetch_thread.join()
-            self._prefetch_thread = None
-            self._prefetch_result = None
-
-    def get_batch(self):
-        if self.mode != "slab":
-            starts = np.random.randint(0, self.n - self.bs - 1, size=(self.batch,), dtype=np.int64)
-            return self.batch_at(starts)
-
-        self._maybe_swap_slab()
-        s = self._slot
-        self._slot ^= 1
-        self._ev[s].synchronize()
-
-        hxn = self._hx[s].numpy()
-        hyn = self._hy[s].numpy()
-        bs = self.bs
-        pool_n = len(self._pool_ids)
-        slots = np.random.randint(0, pool_n, size=(self.batch,))
-        positions = []
-        for j, sl in enumerate(slots):
-            arr = self._pool_ids[int(sl)]
-            pos = int(np.random.randint(0, len(arr) - bs - 1))
-            positions.append(pos)
-            hxn[j] = arr[pos:pos + bs]
-            hyn[j] = arr[pos + 1:pos + 1 + bs]
-
-        self._dx[s].copy_(self._hx[s], non_blocking=True)
-        self._dy[s].copy_(self._hy[s], non_blocking=True)
-        if self._pool_mask is None:
-            self._ev[s].record()
-            return self._dx[s], self._dy[s], None
-
-        # mask is aligned to the targets (same offsets as batch_at: [pos+1 : pos+1+bs])
-        hmn = self._hm[s].numpy()
-        for j, sl in enumerate(slots):
-            pos = positions[j]
-            hmn[j] = self._pool_mask[int(sl)][pos + 1:pos + 1 + bs]
-        self._dm[s].copy_(self._hm[s], non_blocking=True)
-        self._ev[s].record()
-        return self._dx[s], self._dy[s], self._dm[s]
-
-    def fixed_starts(self, n_batches, seed):
-        """Window starts for n_batches batches, drawn once from a private RNG."""
-        rng = np.random.RandomState(seed)
-        return [rng.randint(0, self.n - self.bs - 1, size=(self.batch,), dtype=np.int64)
-                for _ in range(n_batches)]
-
-    def batch_at(self, starts):
-        s = self._slot
-        self._slot ^= 1
-        self._ev[s].synchronize()
-
-        starts_1d = np.asarray(starts, dtype=np.int64).reshape(-1)
-        hxn = self._hx[s].numpy()
-        hyn = self._hy[s].numpy()
-        bs = self.bs
-        for j, pos in enumerate(starts_1d):
-            p = int(pos)
-            hxn[j] = self.ids[p:p + bs]
-            hyn[j] = self.ids[p + 1:p + 1 + bs]
-
-        self._dx[s].copy_(self._hx[s], non_blocking=True)
-        self._dy[s].copy_(self._hy[s], non_blocking=True)
-        if self.mask is None:
-            self._ev[s].record()
-            return self._dx[s], self._dy[s], None
-
-        hmn = self._hm[s].numpy()
-        for j, pos in enumerate(starts_1d):
-            p = int(pos)
-            hmn[j] = self.mask[p + 1:p + 1 + bs]
-        self._dm[s].copy_(self._hm[s], non_blocking=True)
-        self._ev[s].record()
-        return self._dx[s], self._dy[s], self._dm[s]
-
-
-class SyntheticSource:
-    """In-memory synthetic batch source so --bench works before preparing a dataset."""
-
-    def __init__(self, vocab_size, block, batch, device):
-        self.x = torch.randint(0, vocab_size, (batch, block), dtype=torch.long, device=device)
-        self.y = torch.randint(0, vocab_size, (batch, block), dtype=torch.long, device=device)
-
-    def get_batch(self):
-        return self.x, self.y, None
 
 
 COMPILE_MODE = "default"  # set from --compile-mode
@@ -1066,10 +596,13 @@ def main():
                    help="EXPERIMENTAL: cached-weight FP8 linear (Ada/Hopper+, refreshes FP8 weights once per "
                         "optimizer step; same state_dict keys as BF16, measured fastest with b6x21 + --compile)")
     p.add_argument("--compile-mode", choices=("default", "max-autotune-no-cudagraphs", "reduce-overhead"), default="default",
-                   help="torch.compile mode; benchmark it with --bench-current or profile_step.py first")
+                   help="torch.compile mode; benchmark it with --bench-current or benchmarks/profile_step.py first")
     p.add_argument("--fuse-mlp", action="store_true",
                    help="EXPERIMENTAL: fuse SwiGLU gate+up into one matmul (faster, new parameter layout). "
                         "Fresh runs only: unfused checkpoints cannot be resumed with it, and vice versa")
+    p.add_argument("--fused-kernels", choices=("off", "triton", "triton-all", "liger"), default="off",
+                   help="fused norm/activation kernels: triton (RMSNorm + Add+RMSNorm + QK-Norm+RoPE + SwiGLU, "
+                        "zero extra installs, same checkpoint layout), liger (requires liger-kernel), or off")
     p.add_argument("--mhc-streams", type=int, default=1,
                    help="residual stream count: 1 = standard residual (default), 4 = KromHC hyper-connections")
     p.add_argument("--mhc-checkpoint", action="store_true",
@@ -1096,6 +629,14 @@ def main():
                    help="tokens generated at evaluation; set 0 to disable sampling")
     p.add_argument("--resume", action="store_true",
                    help="resume from the newest valid checkpoint (interrupt.pt/last.pt/best.pt)")
+    p.add_argument("--init-from", default=None,
+                   help="fresh run initialized from weights of an existing .pt checkpoint (resets step/opt/LR)")
+    p.add_argument("--distill-dir", default=None,
+                   help="optional offline top-K teacher cache directory produced by distill_cache.py")
+    p.add_argument("--distill-alpha", type=float, default=0.0,
+                   help="blend weight for top-K KL distillation loss (0.0 = off, typical 0.3-0.7)")
+    p.add_argument("--distill-temp", type=float, default=1.0,
+                   help="temperature for top-K KL distillation loss")
     p.add_argument("--bench", action="store_true")
     p.add_argument("--bench-current", action="store_true",
                    help="benchmark only the selected single-GPU configuration without saving")
@@ -1211,6 +752,18 @@ def main():
         p.error("--bench-warmup and --bench-steps must be positive")
     if args.data_seed is not None and args.data_seed < 0:
         p.error("--data-seed must be non-negative")
+    if args.init_from and args.resume:
+        p.error("--init-from cannot be combined with --resume")
+    if not (0.0 <= args.distill_alpha <= 1.0):
+        p.error("--distill-alpha must be between 0.0 and 1.0")
+    if args.distill_temp <= 0:
+        p.error("--distill-temp must be positive")
+    if args.distill_dir and args.distill_alpha <= 0:
+        p.error("--distill-dir requires --distill-alpha > 0")
+    if args.distill_alpha > 0 and not args.distill_dir:
+        p.error("--distill-alpha > 0 requires --distill-dir")
+    if args.distill_dir and fsdp_requested:
+        p.error("--distill-dir is currently supported on single-GPU / DDP only (not FSDP)")
     global COMPILE_MODE
     COMPILE_MODE = args.compile_mode
     global FP8_TRAIN, FP8_CACHED
@@ -1326,7 +879,13 @@ def main():
                     loss_backend=args.loss_backend, loss_chunk_tokens=args.loss_chunk_tokens,
                     local_backend=args.local_backend,
                     mhc_streams=args.mhc_streams, mhc_checkpoint=args.mhc_checkpoint,
-                    compact_rank=args.compact_rank)
+                    compact_rank=args.compact_rank, fused_kernels=args.fused_kernels)
+    if args.fused_kernels != "off":
+        try:
+            from fused_kernels import status_string as _fk_status
+            print(f"[kernels] {_fk_status(args.fused_kernels)}", flush=True)
+        except Exception as _fk_exc:
+            print(f"[kernels] WARNING: fused_kernels={args.fused_kernels} unavailable ({_fk_exc}); using PyTorch", flush=True)
     if args.fuse_mlp:
         print("[train] WARNING: --fuse-mlp is experimental. It changes the parameter layout (w1+w2 -> w12): "
               "checkpoints are NOT interchangeable with unfused ones, and exports/loaders must use the same flag.",
@@ -1342,7 +901,9 @@ def main():
     if rank == 0:
         print(f"[hw] {hw['gpu_name']} ({hw['vram_gb']:.1f} GB VRAM, {hw['sys_ram_gb']:.0f} GB RAM) · "
               f"weights={str(model_dtype).replace('torch.', '')} amp={str(amp_dtype).replace('torch.', '')} "
-              f"opt={args.optimizer} ckpt={args.checkpoint} compile={compile_enabled}")
+              f"opt={args.optimizer} loss={args.loss_backend} fuse_mlp={bool(args.fuse_mlp)} fused={args.fused_kernels} "
+              f"ckpt={args.checkpoint} compile={compile_enabled}")
+
 
     fsdp_groups = None
     if fsdp_enabled:
@@ -1372,6 +933,19 @@ def main():
             cfg, device, STRIDES[args.checkpoint], compile_enabled, dtype=model_dtype, amp_dtype=amp_dtype
         )
         params = raw_model(model).num_params()
+    if rank == 0:
+        try:
+            ckpt_probe = Path(args.ckpt_dir)
+            ckpt_probe.mkdir(parents=True, exist_ok=True)
+            free_gb = shutil.disk_usage(ckpt_probe).free / 1e9
+            est_ckpt_gb = max(0.3, (params * (2 if model_dtype == torch.bfloat16 else 4) * 1.25) / 1e9)
+            copies = 2 + (max(0, args.keep_snapshots) if args.snapshot_every > 0 else 0)
+            need_gb = est_ckpt_gb * copies * 1.3
+            if free_gb < need_gb:
+                print(f"[disk] WARNING: {free_gb:.1f} GB free in {args.ckpt_dir}; "
+                      f"recommend >= {need_gb:.1f} GB for {copies} checkpoints (~{est_ckpt_gb:.2f} GB each)")
+        except OSError:
+            pass
     if distributed and not fsdp_enabled:
         model = DistributedDataParallel(
             model, device_ids=[local_rank], output_device=local_rank,
@@ -1389,7 +963,14 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
 
-    use_slab = (args.slab_pool is True) or (args.slab_pool is None and args.data_seed is None)
+    distill_cache = None
+    if args.distill_dir:
+        # Keep WindowSource in aligned random-access mode so target offsets match topk_* arrays 1:1
+        use_slab = False
+        if args.data_seed is None:
+            args.data_seed = 42
+    else:
+        use_slab = (args.slab_pool is True) or (args.slab_pool is None and args.data_seed is None)
 
     def make_train_source(context):
         batch, accum = microbatch_plan(context, args.block_size, args.batch_size,
@@ -1401,6 +982,38 @@ def main():
 
     active_context = curriculum_plan[0][0] if curriculum_plan else args.block_size
     train_src, active_batch, active_accum = make_train_source(active_context)
+    if args.distill_dir:
+        import hashlib
+        d_meta_path = Path(args.distill_dir) / "meta.json"
+        if not d_meta_path.is_file():
+            raise SystemExit(f"[distill] missing {d_meta_path}; run distill_cache.py first")
+        d_meta = json.loads(d_meta_path.read_text(encoding="utf-8"))
+        if int(d_meta["vocab_size"]) != int(meta["vocab_size"]):
+            raise SystemExit(
+                f"[distill] BLOCKED: tokenizer vocab mismatch — cache has {d_meta['vocab_size']}, "
+                f"dataset has {meta['vocab_size']}. Teacher and student must share the exact tokenizer."
+            )
+        stu_tok_path = Path(args.data_dir) / "tok.model"
+        if d_meta.get("tok_sha256") and stu_tok_path.is_file():
+            stu_sha = hashlib.sha256(stu_tok_path.read_bytes()).hexdigest()
+            if stu_sha != d_meta["tok_sha256"]:
+                raise SystemExit(
+                    "[distill] BLOCKED: tokenizer tok.model SHA-256 mismatch between teacher cache "
+                    "and student dataset. Rebuild distill cache with the student's exact tok.model."
+                )
+        d_k = int(d_meta["top_k"])
+        d_id_dtype = np.int32 if d_meta.get("id_dtype") == "int32" else np.uint16
+        d_n = int(d_meta["num_tokens"])
+        if d_n < int(train_src.n):
+            raise SystemExit(f"[distill] cache has {d_n:,} tokens < train_ids.bin {train_src.n:,}")
+        d_ids = np.memmap(str(Path(args.distill_dir) / "topk_ids.bin"), dtype=d_id_dtype, mode="r", shape=(d_n, d_k))
+        d_logits = np.memmap(str(Path(args.distill_dir) / "topk_logits.bin"), dtype=np.float16, mode="r", shape=(d_n, d_k))
+        distill_cache = {"ids": d_ids, "logits": d_logits, "top_k": d_k, "temp": float(args.distill_temp), "alpha": float(args.distill_alpha)}
+        if rank == 0:
+            print(f"[distill] enabled: top_k={d_k}, alpha={args.distill_alpha}, temp={args.distill_temp}, "
+                  f"teacher={d_meta.get('teacher_id', '?')}", flush=True)
+            if compile_enabled:
+                print("[distill] NOTE: distillation runs the unwrapped backbone directly (drop --compile if slower or using DDP).", flush=True)
     val_src = WindowSource(f"{args.data_dir}/val_ids.bin",
                            f"{args.data_dir}/val_mask.bin" if masked else None,
                            args.block_size, args.batch_size, device)
@@ -1425,6 +1038,10 @@ def main():
         model, args.lr, fused=not fsdp_enabled, groups=fsdp_groups,
         optimizer_name=args.optimizer,
     )
+    if args.optimizer == "adafactor-sr" and rank == 0:
+        import optim as _optim_mod
+        _fused_on = bool(getattr(opt, "fused_sr", False) and getattr(_optim_mod, "_HAS_TRITON", False) and model_dtype == torch.bfloat16)
+        print(f"[opt] DeviceAdafactor fused Triton SR: {'ON' if _fused_on else 'OFF (eager fallback)'}", flush=True)
     if args.optimizer == "muon":
         for g in opt.param_groups:
             if g.get("muon"):
@@ -1484,9 +1101,12 @@ def main():
                         cfg.mlp_hidden, cfg.position_encoding,
                         cfg.rope_theta, cfg.vocab_size, cfg.local_window, cfg.global_every)
         if old_arch != current_arch:
+            arch_names = ("n_layer", "n_embd", "n_head", "n_kv_head", "mlp_hidden",
+                          "position_encoding", "rope_theta", "vocab_size", "local_window", "global_every")
+            diffs = [f"{n}: ckpt={o} vs now={c_}" for n, o, c_ in zip(arch_names, old_arch, current_arch) if o != c_]
             raise SystemExit(
-                f"[train] cannot resume {resume_path}: checkpoint architecture "
-                "does not match; use a new --ckpt-dir to start fresh"
+                f"[train] cannot resume {resume_path}: checkpoint architecture does not match "
+                f"({', '.join(diffs)}); use a new --ckpt-dir to start fresh"
             )
         checkpoint_optimizer = c.get("optimizer_name", "adamw")
         if checkpoint_optimizer != args.optimizer:
@@ -1518,6 +1138,44 @@ def main():
         print(f"[train] resumed at step {start:,}/{max_steps:,} (best val {best:.4f}, "
               f"prior elapsed {fmt_time(elapsed_offset)})")
         del c
+        torch.cuda.empty_cache()
+    elif args.init_from:
+        if fsdp_enabled:
+            raise SystemExit("[train] --init-from is currently supported on single-GPU / DDP only (not FSDP)")
+        init_path = Path(args.init_from)
+        if not init_path.is_file():
+            raise SystemExit(f"[train] --init-from checkpoint not found: {init_path}")
+        c_init = torch.load(init_path, map_location="cpu", weights_only=False)
+        sc = c_init.get("cfg", {}) if isinstance(c_init, dict) else {}
+        if bool(sc.get("fuse_mlp", False)) != bool(cfg.fuse_mlp):
+            raise SystemExit(
+                f"[train] BLOCKED: --init-from {init_path} has fuse_mlp={bool(sc.get('fuse_mlp', False))} "
+                f"but current run has fuse_mlp={bool(cfg.fuse_mlp)}"
+            )
+        init_mhc = int(c_init.get("mhc_streams", sc.get("mhc_streams", 1)))
+        if init_mhc != int(cfg.mhc_streams):
+            raise SystemExit(
+                f"[train] BLOCKED: --init-from {init_path} has mhc_streams={init_mhc} "
+                f"but current run has mhc_streams={cfg.mhc_streams}"
+            )
+        arch_names = ("n_layer", "n_embd", "n_head", "n_kv_head", "mlp_hidden",
+                      "position_encoding", "rope_theta", "vocab_size", "local_window", "global_every")
+        old_arch = (sc.get("n_layer"), sc.get("n_embd"), sc.get("n_head"),
+                    sc.get("n_kv_head", 0), sc.get("mlp_hidden", 0),
+                    sc.get("position_encoding", "learned"),
+                    sc.get("rope_theta", 500000.0), sc.get("vocab_size"),
+                    sc.get("local_window", 0), sc.get("global_every", 6))
+        current_arch = (cfg.n_layer, cfg.n_embd, cfg.n_head, cfg.n_kv_head,
+                        cfg.mlp_hidden, cfg.position_encoding,
+                        cfg.rope_theta, cfg.vocab_size, cfg.local_window, cfg.global_every)
+        if old_arch != current_arch:
+            diffs = [f"{n}: ckpt={o} vs now={c_}" for n, o, c_ in zip(arch_names, old_arch, current_arch) if o != c_]
+            raise SystemExit(f"[train] BLOCKED: --init-from architecture mismatch ({', '.join(diffs)})")
+        sd_raw = c_init["model"] if "model" in c_init else c_init
+        clean_sd = {k.replace("_orig_mod.", ""): v for k, v in sd_raw.items()}
+        raw_model(model).load_state_dict(clean_sd, strict=True)
+        print(f"[train] initialized weights from {init_path} (fresh step=0, opt/LR/curriculum reset)")
+        del c_init, sd_raw, clean_sd
         torch.cuda.empty_cache()
     else:
         print("[train] initializing model from random weights (from scratch)")
@@ -1559,9 +1217,9 @@ def main():
     def ema_update():
         d = min(args.ema_decay, (1 + step) / (10 + step))
         with torch.no_grad():
-            torch._foreach_lerp_(
-                wema, [q.detach() if q.dtype == torch.float32 else q.detach().float() for q in ema_params],
-                1.0 - d)
+            srcs = [q.detach() for q in ema_params]
+            torch._foreach_mul_(wema, d)
+            torch._foreach_add_(wema, srcs, alpha=1.0 - d)
 
     @contextmanager
     def use_ema():
@@ -1801,7 +1459,54 @@ def main():
                     )
                     with offload_ctx:
                         with amp:
-                            _, loss = model(x, y, m)
+                            if distill_cache is None:
+                                _, loss = model(x, y, m)
+                            else:
+                                from torch.utils.checkpoint import checkpoint as _distill_ckpt
+                                rm = raw_model(model)
+                                h_x = rm.wte(x)
+                                if rm.wpe is not None:
+                                    h_x = h_x + rm.wpe(torch.arange(x.size(1), device=x.device))
+                                if getattr(rm, "mhc_streams", 1) > 1:
+                                    h_x = h_x.unsqueeze(2).expand(x.size(0), x.size(1), rm.mhc_streams, h_x.size(-1)).contiguous()
+                                for bi, blk in enumerate(rm.blocks):
+                                    if rm.training and rm.checkpoint_stride and bi % rm.checkpoint_stride == 0:
+                                        h_x = _distill_ckpt(blk, h_x, use_reentrant=False)
+                                    else:
+                                        h_x = blk(h_x)
+                                if getattr(rm, "mhc_streams", 1) > 1:
+                                    h_x = h_x.mean(dim=2)
+                                h_x = rm.ln_f(h_x)
+                                ce_loss = rm._chunked_cross_entropy(h_x, y, m)
+                                _starts_1d = np.asarray(starts, dtype=np.int64).reshape(-1)
+                                t_ids_np = np.stack([distill_cache["ids"][int(p0) + 1:int(p0) + 1 + active_context] for p0 in _starts_1d])
+                                t_log_np = np.stack([distill_cache["logits"][int(p0) + 1:int(p0) + 1 + active_context] for p0 in _starts_1d])
+                                t_ids = torch.from_numpy(t_ids_np.astype(np.int64, copy=False)).to(device, non_blocking=True)
+                                t_log = torch.from_numpy(t_log_np).to(device=device, dtype=torch.float32, non_blocking=True)
+                                h_flat = h_x.reshape(-1, h_x.size(-1))
+                                ti_flat = t_ids.reshape(-1, distill_cache["top_k"])
+                                tl_flat = t_log.reshape(-1, distill_cache["top_k"])
+                                m_flat = m.reshape(-1).float() if m is not None else None
+                                T_d = distill_cache["temp"]
+                                chunk_d = max(512, (1 << 25) // rm.lm_head.weight.size(0))
+                                kl_sum = h_flat.new_zeros((), dtype=torch.float32)
+                                kl_den = m_flat.sum().clamp_min(1.0) if m_flat is not None else float(h_flat.size(0))
+                                for ci in range(0, h_flat.size(0), chunk_d):
+                                    hc = h_flat[ci:ci + chunk_d]
+                                    tic = ti_flat[ci:ci + chunk_d]
+                                    tlc = tl_flat[ci:ci + chunk_d]
+                                    lg = rm.lm_head(hc).float() / T_d
+                                    lse = torch.logsumexp(lg, dim=-1, keepdim=True)
+                                    stu_topk_lp = lg.gather(-1, tic) - lse
+                                    tea_topk_p = torch.softmax(tlc / T_d, dim=-1)
+                                    tea_topk_lp = torch.log_softmax(tlc / T_d, dim=-1)
+                                    tok_kl = (tea_topk_p * (tea_topk_lp - stu_topk_lp)).sum(dim=-1) * (T_d * T_d)
+                                    if m_flat is not None:
+                                        tok_kl = tok_kl * m_flat[ci:ci + chunk_d]
+                                    kl_sum = kl_sum + tok_kl.sum()
+                                kl_loss = kl_sum / kl_den
+                                a_d = distill_cache["alpha"]
+                                loss = (1.0 - a_d) * ce_loss + a_d * kl_loss
                     loss = loss / active_accum
                     scaler.scale(loss).backward()
                 step_loss += loss.detach()
@@ -1852,6 +1557,10 @@ def main():
             opt.zero_grad(set_to_none=True)
             step += 1
             nwin += 1
+            if step == 1 and start == 0 and rank == 0 and not dash.enabled:
+                _s1_loss = float(step_loss.item())
+                print(f"[train] step 1 check: loss={_s1_loss:.4f} (expected random ~{math.log(cfg.vocab_size):.2f})",
+                      flush=True)
             if FP8_CACHED and not fsdp_enabled:
                 from fp8_linear import refresh_fp8_weights
                 refresh_fp8_weights(raw_model(model))
@@ -1973,14 +1682,18 @@ def main():
                     if args.sample_tokens > 0:
                         dash.sample = sample()
                     torch.cuda.empty_cache()
+                    last_t = time.time()  # exclude eval/save/sample pause from next tok/s window
 
                 eta = (max_steps - step) * tps_step / max(ema, 1)
+                flops_per_tok = 6.0 * params + 12.0 * cfg.n_layer * cfg.n_embd * active_context
+                tflops = (flops_per_tok * ema) / 1e12
                 g_ = dash.info.get("grad")
                 jlog({"t": round(time.time(), 1), "step": step, "loss": round(shown, 5),
                       "val": None if val is None else round(val, 5), "best": round(best, 5),
                       "val_raw": dash.info.get("val_raw") if need_eval else None,
                       "val_ema": dash.info.get("val_ema") if need_eval else None,
-                      "lr": lr, "tok_s": round(ema), "vram_gb": round(vgb, 2),
+                      "lr": lr, "tok_s": round(ema), "tflops": round(tflops, 2),
+                      "eta_sec": round(eta, 1), "vram_gb": round(vgb, 2),
                       "grad_pre": g_ and round(g_[0], 4), "grad_post": g_ and round(g_[1], 4),
                       "grad_max": g_ and round(g_[2], 3), "clip_pct": g_ and round(g_[3], 1),
                       "skipped_nonfinite": skipped_nan, "spikes": spike_count,
@@ -1989,11 +1702,14 @@ def main():
                           vtotal, val, best, step * tps_step, vlive=vlive, vresv=vresv)
                 if rank == 0 and not dash.enabled:
                     val_str = f" val {val:.4f}" if need_eval and val is not None else ""
-                    print(f"step {step}/{max_steps} loss {shown:.4f}{val_str} {ema/1000:.1f}k tok/s "
+                    gn_str = f" gn {g_[0]:.2f}" if g_ is not None else ""
+                    print(f"step {step}/{max_steps} loss {shown:.4f}{val_str} lr {lr:.2e}{gn_str} "
+                          f"{ema/1000:.1f}k tok/s ({tflops:.1f} TF) eta {fmt_time(eta)} "
                           f"vram {vgb:.2f}GB", flush=True)
             elif need_periodic_save:
                 save_safe([last_path])
                 last_save_t = time.time()
+                last_t = time.time()  # exclude checkpoint save pause from next tok/s window
 
             if spike_stop:   # exit WITHOUT saving: keep last.pt / snapshots as the recovery point
                 break
